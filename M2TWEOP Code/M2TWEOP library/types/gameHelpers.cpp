@@ -7,6 +7,9 @@
 #include "gameHelpers.h"
 
 #include "campaign.h"
+#include "character.h"
+#include "faction.h"
+#include "settlement.h"
 #include "luaPlugin.h"
 #include "dataOffsets.h"
 #include "events.h"
@@ -198,17 +201,331 @@ namespace gameHelpers
 
 	std::string callConsole(const std::string& cmdName, sol::variadic_args va)
 	{
-		char buffer[100]{};
-		buffer[0] = '\0';
+		// The game's console commands write their output into this buffer and assume the console's
+		// own 4096 bytes; a 100-byte buffer was overrun by any command printing more than a line or
+		// two (diplomacy_costs prints 32 lines), smashing the stack (Parley research 11-26).
+		// 8192 on the heap: twice what the game assumes, and no large stack frame.
+		constexpr size_t consoleBufferSize = 8192;
+		std::vector<char> buffer(consoleBufferSize, '\0');
 		if (va.size() == 0)
-			callGameConsoleCommand(cmdName.c_str(), "", buffer);
+			callGameConsoleCommand(cmdName.c_str(), "", buffer.data());
 		else
-			callGameConsoleCommand(cmdName.c_str(), va.begin()->as<std::string>().c_str(), buffer);
+			callGameConsoleCommand(cmdName.c_str(), va.begin()->as<std::string>().c_str(), buffer.data());
+		buffer[consoleBufferSize - 1] = '\0';
 		if (buffer[0] == '\0')
-			sprintf_s(buffer, "error");
-		return buffer;
+			return "error";
+		return std::string(buffer.data());
 	}
 	
+	// ---- Diplomatic proposals (forkLevel 8) ----------------------------------------------------------
+	// A proposal sent the way the diplomacy scroll sends one, answered by the receiver's own AI
+	// negotiator. Steam 1.5 addresses only. Layout and flow: Parley's static read of medieval2.exe
+	// (DIPLOMATIC_PROPOSITION is 0x408 bytes; the reply mirrors the game's own 0x5d2f50).
+	namespace dipProposal
+	{
+		constexpr size_t size = 0x408;
+		struct alignas(4) proposition { std::uint8_t raw[size]; };
+
+		using ctor_t = void*(__thiscall*)(proposition*);
+		using dtor_t = void(__thiscall*)(proposition*);
+		using copy_t = void*(__thiscall*)(proposition*, const proposition*);
+		using assign_t = void(__thiscall*)(proposition*, const proposition*);
+		using tpSet_t = void(__thiscall*)(void* trackedPtr, void* object);
+		using meet_t = void(__thiscall*)(void* dipMgr, proposition*);
+		using decide_t = int(__thiscall*)(void* negotiator, proposition*, void* aiParam);
+		using negPrep_t = void(__thiscall*)(void* negotiator, proposition*, void* aiParam);
+		using reset_t = void(__thiscall*)(void* object);
+		using reply_t = void(__thiscall*)(void* dipMgr, proposition*, int issuerFactionId);
+		using conclude_t = void(__thiscall*)(void* dipMgr, proposition*, bool success, bool flag);
+		using apply_t = void(__thiscall*)(proposition*);
+
+		constexpr DWORD ctor = 0x4ee5e0, dtor = 0x4ee6b0, copy = 0x4ee830, assign = 0x4edbf0, tpSet = 0x5c8710,
+			beginMeeting = 0x5031a0, decide = 0x5d4fc0, negPrep = 0x5d3780, negReset = 0x5d3240,
+			amCleanup = 0x5d2f00, sendPenalty = 0x5041c0, sendAccept = 0x5041e0, sendDecline = 0x504460,
+			sendReject = 0x504480, sendInsult = 0x5044a0, conclude = 0x505080, applyDeal = 0x5cf070;
+		// the open meeting (receiver faction*, sender CHARACTER*) and the force_diplomacy switches
+		constexpr DWORD meetingReceiver = 0x16a7ee0, meetingSender = 0x16a7ee4, forceDiplomacy = 0x16ad870;
+		constexpr int maxRegions = 224, maxFactions = 31, noFaction = 0x1f;
+
+		std::uint32_t& u32(proposition& p, const size_t off) { return *reinterpret_cast<std::uint32_t*>(p.raw + off); }
+		std::int32_t& i32(proposition& p, const size_t off) { return *reinterpret_cast<std::int32_t*>(p.raw + off); }
+		void setBit(proposition& p, const size_t off, const int bit) { u32(p, off) |= 1u << bit; }
+		bool bit(proposition& p, const size_t off, const int b) { return (u32(p, off) >> b & 1u) != 0; }
+
+		// item bits: A at +0x40, B at +0x44 (B bits 25-27 are the status)
+		constexpr size_t A = 0x40, B = 0x44;
+		struct sideLayout { int money, tributeAmount, tributeYears, regions, attack, protectorateBit, accessBit, mapBit, tributeBit; };
+		// "offer" = what the proposer gives; "demand" = what the proposer asks for
+		constexpr sideLayout offerSide{0x4c, 0x54, 0x5c, 0x6c, 0xac, 5, 2, 10, 16};
+		constexpr sideLayout demandSide{0x50, 0x58, 0x60, 0x8c, 0xb0, 4, 6, 12, 21};
+		constexpr int ceasefireBit = 15, allianceBit = 19, tradeBit = 30;  // in A, one bit for both sides
+
+		// fills one side; returns an error word, or "" when every item was understood
+		std::string fill(proposition& p, const sideLayout& s, const sol::table& items)
+		{
+			std::string error;
+			items.for_each([&](const sol::object& key, const sol::object& value)
+			{
+				if (!error.empty())
+					return;
+				const std::string k = key.is<std::string>() ? key.as<std::string>() : "";
+				const bool on = value.is<bool>() ? value.as<bool>() : !value.is<sol::lua_nil_t>();
+				if (k == "money" && value.is<int>())
+				{
+					if (value.as<int>() < 0)
+						error = "bad_money";
+					else
+						i32(p, s.money) = value.as<int>();
+				}
+				else if (k == "tribute" && value.is<sol::table>())
+				{
+					const sol::table t = value.as<sol::table>();
+					const int amount = t.get_or("amount", 0), years = t.get_or("years", 0);
+					if (amount <= 0 || years <= 0 || years > 20)
+						error = "bad_tribute";
+					else
+					{
+						i32(p, s.tributeAmount) = amount;
+						i32(p, s.tributeYears) = years;
+						setBit(p, B, s.tributeBit);
+					}
+				}
+				else if (k == "regions" && value.is<sol::table>())
+				{
+					if (u32(p, s.regions) != 7)
+						error = "region_set_layout";
+					value.as<sol::table>().for_each([&](const sol::object&, const sol::object& r)
+					{
+						const int id = r.is<int>() ? r.as<int>() : -1;
+						if (id < 0 || id >= maxRegions)
+							error = "bad_region";
+						else if (error.empty())
+							setBit(p, s.regions + 4 + 4 * (id / 32), id % 32);
+					});
+				}
+				else if (k == "attack" && value.is<sol::table>())
+				{
+					value.as<sol::table>().for_each([&](const sol::object&, const sol::object& f)
+					{
+						const int id = f.is<int>() ? f.as<int>() : -1;
+						if (id < 0 || id >= maxFactions)
+						{
+							if (error.empty())
+								error = "bad_faction";
+						}
+						else
+							setBit(p, s.attack, id);
+					});
+				}
+				else if (k == "protectorate" && on) setBit(p, A, s.protectorateBit);
+				else if (k == "access" && on) setBit(p, B, s.accessBit);
+				else if (k == "map" && on) setBit(p, B, s.mapBit);
+				else if (k == "ceasefire" && on) setBit(p, A, ceasefireBit);
+				else if (k == "alliance" && on) setBit(p, A, allianceBit);
+				else if (k == "trade" && on) setBit(p, A, tradeBit);
+				else if (on)
+					error = "unknown_item:" + k;
+			});
+			return error;
+		}
+
+		bool anyRegion(proposition& p, const sideLayout& s)
+		{
+			for (int w = 0; w < maxRegions / 32; ++w)
+				if (u32(p, s.regions + 4 + 4 * w) != 0)
+					return true;
+			return false;
+		}
+
+		sol::table read(sol::state_view& lua, proposition& p, const sideLayout& s)
+		{
+			sol::table t = lua.create_table();
+			if (i32(p, s.money) != 0) t["money"] = i32(p, s.money);
+			if (bit(p, B, s.tributeBit))
+				t["tribute"] = lua.create_table_with("amount", i32(p, s.tributeAmount), "years", i32(p, s.tributeYears));
+			sol::table regions = lua.create_table();
+			for (int id = 0; id < maxRegions; ++id)
+				if (bit(p, s.regions + 4 + 4 * (id / 32), id % 32)) regions.add(id);
+			if (regions.size() > 0) t["regions"] = regions;
+			sol::table attack = lua.create_table();
+			for (int id = 0; id < maxFactions; ++id)
+				if (bit(p, s.attack, id)) attack.add(id);
+			if (attack.size() > 0) t["attack"] = attack;
+			if (bit(p, A, s.protectorateBit)) t["protectorate"] = true;
+			if (bit(p, B, s.accessBit)) t["access"] = true;
+			if (bit(p, B, s.mapBit)) t["map"] = true;
+			return t;
+		}
+
+		std::string reasonText(proposition& p)
+		{
+			const auto text = reinterpret_cast<const wchar_t*>(p.raw + 0x1ac);
+			const int n = static_cast<int>(wcsnlen(text, 300));
+			if (n == 0)
+				return "";
+			const int bytes = WideCharToMultiByte(CP_UTF8, 0, text, n, nullptr, 0, nullptr, nullptr);
+			std::string out(bytes > 0 ? bytes : 0, '\0');
+			if (bytes > 0)
+				WideCharToMultiByte(CP_UTF8, 0, text, n, out.data(), bytes, nullptr, nullptr);
+			return out;
+		}
+
+		bool meetingOpen()
+		{
+			return *reinterpret_cast<void**>(meetingReceiver) != nullptr || *reinterpret_cast<void**>(meetingSender) != nullptr;
+		}
+	}
+
+	sol::table proposeDeal(sol::this_state state, character* diplomat, character* receiverCharacter,
+		settlementStruct* receiverSettlement, const sol::table& offer, const sol::table& demand)
+	{
+		using namespace dipProposal;
+		sol::state_view lua(state);
+		sol::table out = lua.create_table();
+		auto refuse = [&](const std::string& why) { out["result"] = "refused"; out["reason"] = why; return out; };
+
+		if (getGameVersion() != 2)
+			return refuse("steam_only");
+		if (!diplomat || !diplomat->getFaction())
+			return refuse("no_diplomat");
+		factionStruct* sender = diplomat->getFaction();
+		factionStruct* target = receiverCharacter ? receiverCharacter->getFaction()
+			: receiverSettlement ? receiverSettlement->faction : nullptr;
+		if (!target || target == sender)
+			return refuse("no_receiver");
+		if (receiverCharacter && receiverSettlement && receiverSettlement->faction != target)
+			return refuse("receivers_differ");
+		if (target->isPlayerControlled == 1 || !target->aiFaction)
+			return refuse("receiver_not_ai");
+		void* am = *reinterpret_cast<void**>(reinterpret_cast<char*>(target->aiFaction) + 0x24);
+		if (!am)
+			return refuse("receiver_not_ai");
+		void* neg = *reinterpret_cast<void**>(static_cast<char*>(am) + 0x8);
+		void* param = *reinterpret_cast<void**>(static_cast<char*>(am) + 0xc);
+		if (!neg)
+			return refuse("no_negotiator");
+		if (*reinterpret_cast<std::uint8_t*>(forceDiplomacy) != 0 || *reinterpret_cast<std::uint8_t*>(forceDiplomacy + 1) != 0)
+			return refuse("force_diplomacy_on");
+		if (meetingOpen())
+			return refuse("meeting_open");
+		const auto camp = campaignHelpers::getCampaignData();
+		if (!camp)
+			return refuse("no_campaign");
+		void* dipMgr = &camp->interFactionMarriage[0][0];
+
+		proposition p{}, q{};
+		GAME_FUNC_RAW(ctor_t, ctor)(&p);
+		if (u32(p, 0x0) != noFaction || u32(p, 0x4) != noFaction)
+		{
+			GAME_FUNC_RAW(dtor_t, dtor)(&p);
+			return refuse("layout_mismatch");
+		}
+		u32(p, 0x0) = sender->factionID;
+		u32(p, 0x4) = target->factionID;
+		GAME_FUNC_RAW(tpSet_t, tpSet)(p.raw + 0x08, diplomat);
+		if (receiverCharacter)
+			GAME_FUNC_RAW(tpSet_t, tpSet)(p.raw + 0x20, receiverCharacter);
+		if (receiverSettlement)
+			GAME_FUNC_RAW(tpSet_t, tpSet)(p.raw + 0x28, receiverSettlement);
+		std::string error = fill(p, offerSide, offer);
+		if (error.empty())
+			error = fill(p, demandSide, demand);
+		const bool empty = i32(p, offerSide.money) == 0 && i32(p, demandSide.money) == 0 && (u32(p, A) == 0)
+			&& (u32(p, B) & 0x01ffffffu) == 0 && u32(p, offerSide.attack) == 0 && u32(p, demandSide.attack) == 0
+			&& !anyRegion(p, offerSide) && !anyRegion(p, demandSide);
+		if (!error.empty() || empty)
+		{
+			GAME_FUNC_RAW(dtor_t, dtor)(&p);
+			return refuse(error.empty() ? "empty" : error);
+		}
+
+		// the scroll's path: 505200 opens the meeting, then the receiver's AI answers a copy (0x5d2f50)
+		GAME_FUNC_RAW(meet_t, beginMeeting)(dipMgr, &p);
+		if (!meetingOpen())
+		{
+			// 0x5031a0 opens it only when a character handle passes its check; without an open
+			// meeting the game would apply an accepted deal but record nothing of it
+			GAME_FUNC_RAW(dtor_t, dtor)(&p);
+			return refuse("meeting_not_opened");
+		}
+		GAME_FUNC_RAW(copy_t, copy)(&q, &p);
+		auto& busy = *(static_cast<std::uint8_t*>(am) + 0x20);
+		if (busy)
+			busy = 0;
+		const int code = GAME_FUNC_RAW(decide_t, decide)(neg, &q, param);
+		out["code"] = code;
+		out["value"] = *reinterpret_cast<float*>(q.raw + 0x404);
+		out["reason"] = reasonText(q);
+		const int ai = target->factionID;
+		// The reply. For an AI sender it goes through the game's own sender (0x5041e0 etc.), as in
+		// 0x5d2f50. For a human sender those end in 0xbaf870, the diplomacy response scroll, which
+		// expects the diplomacy screen open: with none open the game failed ("unspecified error",
+		// Parley bench 11-26 13:42). So for a human sender the binding does what 0x505200 does on
+		// each answer, without the scroll: apply the deal (0x5cf070) and conclude the meeting.
+		const bool humanSender = sender->isPlayerControlled == 1;
+		auto answer = [&](const DWORD sendFn, const bool applyIt, const bool success)
+		{
+			if (!humanSender)
+				GAME_FUNC_RAW(reply_t, sendFn)(dipMgr, &q, ai);
+			else
+			{
+				if (applyIt)
+					GAME_FUNC_RAW(apply_t, applyDeal)(&q);
+				GAME_FUNC_RAW(conclude_t, conclude)(dipMgr, &p, success, true);
+			}
+		};
+		switch (code)
+		{
+		case 4:
+			GAME_FUNC_RAW(negPrep_t, negPrep)(neg, &q, param);
+			GAME_FUNC_RAW(reset_t, negReset)(neg);
+			answer(sendAccept, true, true);
+			out["result"] = "accept";
+			break;
+		case 2:
+			GAME_FUNC_RAW(negPrep_t, negPrep)(neg, &q, param);
+			GAME_FUNC_RAW(reset_t, negReset)(neg);
+			answer(sendPenalty, true, false);
+			out["result"] = "accept_with_penalty";
+			break;
+		case 3:
+			answer(sendDecline, false, false);
+			out["result"] = "decline";
+			break;
+		case 5:
+			GAME_FUNC_RAW(reset_t, negReset)(neg);
+			answer(sendReject, false, false);
+			out["result"] = "reject";
+			break;
+		case 6:
+			GAME_FUNC_RAW(reset_t, negReset)(neg);
+			answer(sendInsult, false, false);
+			out["result"] = "insult";
+			break;
+		case 1:
+			// the AI's own terms go back to the ruler, who may propose them next; this meeting fails
+			out["result"] = "counter";
+			out["counter"] = lua.create_table_with("sender", static_cast<int>(u32(q, 0x0)),
+				"receiver", static_cast<int>(u32(q, 0x4)), "offer", read(lua, q, offerSide), "demand", read(lua, q, demandSide),
+				"ceasefire", bit(q, A, ceasefireBit), "alliance", bit(q, A, allianceBit), "trade", bit(q, A, tradeBit));
+			// no negotiator reset here, as in the game's 0x5d2f50: its refusal count stands, so an AI
+			// asked again and again runs out of patience (5, reject) as it does with a player
+			break;
+		default:
+			if (code == 7)
+				GAME_FUNC_RAW(reset_t, negReset)(neg);
+			out["result"] = "other";
+			break;
+		}
+		// every path ends with the meeting closed (a counter or "other" closes it as a failed meeting)
+		if (meetingOpen())
+			GAME_FUNC_RAW(conclude_t, conclude)(dipMgr, &p, false, true);
+		GAME_FUNC_RAW(reset_t, amCleanup)(am);
+		GAME_FUNC_RAW(dtor_t, dtor)(&q);
+		GAME_FUNC_RAW(dtor_t, dtor)(&p);
+		return out;
+	}
+
 	bool callGameConsoleCommand(const char* name, const char* arg, char* errorBuffer)
 	{
 		if (!name)

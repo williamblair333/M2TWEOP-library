@@ -539,10 +539,14 @@ sol::state* luaPlugin::init(std::string& luaFilePath, std::string& modPath)
 	be read (to tell a live message icon from a cleared one, which look alike).
 	6: uiElementStruct:activate(), the element's own virtual use function (slot 60), so a minimized message
 	icon opens its message; execute() only suits buttons.
+	7: M2TWEOP.callConsole gives the game an 8192-byte output buffer (was 100, overrun by any command
+	printing more than a line or two, e.g. diplomacy_costs), and returns the whole output.
+	8: M2TWEOP.proposeDeal(diplomat, receiverCharacter, receiverSettlement, offer, demand), a diplomatic
+	proposal answered by the receiving AI faction's own negotiator (Steam only).
 	A script that relies on one of these checks the level instead of guessing from the API's shape.
 	@tfield int forkLevel
 	*/
-	tables.M2TWEOP.set("forkLevel", 6);
+	tables.M2TWEOP.set("forkLevel", 8);
 
 	/***
 	Set perfect spy.
@@ -1153,6 +1157,22 @@ sol::state* luaPlugin::init(std::string& luaFilePath, std::string& modPath)
 		end
 	*/
 	tables.M2TWEOP.set_function("callConsole", &gameHelpers::callConsole);
+
+	/***
+	Propose a deal the way the diplomacy scroll does, and get the receiving AI faction's own answer. The proposal is judged by the same negotiator the game uses for a player's proposal, and an accepted deal is carried out by the game. Steam 1.5 only. Call it once per tick, never from inside an event it raises. The game's own reply scroll may open for a human sender.
+	Item keys, in offer (what the sender gives) or demand (what it asks): money, tribute = {amount, years}, regions = {regionID...}, attack = {factionID...}, protectorate, access, map; ceasefire, alliance and trade in either table.
+	@function M2TWEOP.proposeDeal
+	@tparam character diplomat The sender's character who meets the receiver.
+	@tparam character receiverCharacter The receiver's character met, or nil.
+	@tparam settlementStruct receiverSettlement The receiver's settlement met, or nil.
+	@tparam table offer
+	@tparam table demand
+	@treturn table {result = "accept"|"accept_with_penalty"|"decline"|"reject"|"insult"|"counter"|"other"|"refused", code, value, reason, counter = {sender, receiver, offer, demand, ceasefire, alliance, trade}}
+	@usage
+	local r = M2TWEOP.proposeDeal(diplomat, nil, paris, {money = 2000, ceasefire = true}, {})
+	print(r.result, r.value, r.reason)
+	*/
+	tables.M2TWEOP.set_function("proposeDeal", &gameHelpers::proposeDeal);
 	
 	/***
 	Set an event\_counter value, does not work for counters, only event\_counters.

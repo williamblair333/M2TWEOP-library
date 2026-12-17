@@ -618,6 +618,8 @@ namespace gameHelpers
 	void setDisplayEnemyStats(bool set);
 	
 	std::string callConsole(const std::string& cmdName, sol::variadic_args va);
+	sol::table proposeDeal(sol::this_state state, character* diplomat, character* receiverCharacter,
+		settlementStruct* receiverSettlement, const sol::table& offer, const sol::table& demand);
 	bool callGameConsoleCommand(const char* name, const char* arg, char* errorBuffer);
 	DWORD getScriptCommandByName(const char* cmdName);
 	bool conditionLua(const std::string& condition, const eventTrigger* eventData);
